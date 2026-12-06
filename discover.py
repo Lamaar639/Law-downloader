@@ -1,13 +1,13 @@
 import json
 import os
 import time
+import urllib.error
 import urllib.request
 import xml.etree.ElementTree as ET
 
-# Defaults: 'all' (or 'ukpga' for Public General Acts, 'uksi' for Statutory Instruments)
 LEG_TYPE = os.getenv("LEG_TYPE", "ukpga").strip()
 YEAR = os.getenv("LEG_YEAR", "").strip()
-MAX_PAGES = int(os.getenv("MAX_PAGES", "0"))  # 0 = no limit (fetch all pages)
+MAX_PAGES = int(os.getenv("MAX_PAGES", "0"))
 
 HEADERS = {"User-Agent": "GitHubActions-UKLawArchiver/1.0"}
 NS = {"atom": "http://www.w3.org/2005/Atom"}
@@ -20,10 +20,32 @@ def build_start_url():
   return f"{base}/data.feed?results-count=100"
 
 
-def fetch_xml(url):
-  req = urllib.request.Request(url, headers=HEADERS)
-  with urllib.request.urlopen(req, timeout=30) as resp:
-    return ET.fromstring(resp.read())
+def fetch_xml_with_retry(url, retries=5, backoff=2):
+  for attempt in range(1, retries + 1):
+    try:
+      req = urllib.request.Request(url, headers=HEADERS)
+      with urllib.request.urlopen(req, timeout=45) as resp:
+        return ET.fromstring(resp.read())
+    except urllib.error.HTTPError as e:
+      if e.code in (429, 500, 502, 503, 504) and attempt < retries:
+        wait = backoff * (2 ** (attempt - 1))
+        print(
+            f"HTTP {e.code} on {url} — retrying in {wait}s (attempt"
+            f" {attempt}/{retries})..."
+        )
+        time.sleep(wait)
+      else:
+        raise
+    except Exception as e:
+      if attempt < retries:
+        wait = backoff * (2 ** (attempt - 1))
+        print(
+            f"Network error ({e}) on {url} — retrying in {wait}s (attempt"
+            f" {attempt}/{retries})..."
+        )
+        time.sleep(wait)
+      else:
+        raise
 
 
 def main():
@@ -34,7 +56,14 @@ def main():
 
   while next_url:
     print(f"Fetching feed page {page}: {next_url}")
-    root = fetch_xml(next_url)
+    try:
+      root = fetch_xml_with_retry(next_url)
+    except Exception as e:
+      print(
+          f"Failed to fetch feed page {page} after retries ({e}). Stopping"
+          " discovery with links collected so far."
+      )
+      break
 
     for entry in root.findall("atom:entry", NS):
       id_el = entry.find("atom:id", NS)
@@ -56,7 +85,6 @@ def main():
           "xml_url": f"{raw_id}/data.xml",
       })
 
-    # Find the next page link in the Atom feed
     next_url = None
     for link in root.findall("atom:link", NS):
       if link.attrib.get("rel") == "next":
@@ -68,7 +96,7 @@ def main():
       break
 
     page += 1
-    time.sleep(0.25)  # Stay well below 3,000 requests per 5 mins
+    time.sleep(0.35)
 
   with open("links.json", "w", encoding="utf-8") as f:
     json.dump(all_links, f, indent=2)
