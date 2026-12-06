@@ -7,17 +7,38 @@ import urllib.request
 import xml.etree.ElementTree as ET
 
 HEADERS = {"User-Agent": "GitHubActions-UKLawArchiver/1.0"}
-WORD_LIMIT_PER_FILE = 450_000  # Safe buffer under NotebookLM's 500k word limit
+WORD_LIMIT_PER_FILE = 450_000
 OUTPUT_DIR = "notebooklm_files"
 
 
-def fetch_act_text(xml_url):
-  req = urllib.request.Request(xml_url, headers=HEADERS)
-  with urllib.request.urlopen(req, timeout=45) as resp:
-    root = ET.fromstring(resp.read())
-  # Extract all text nodes and normalize whitespace
-  raw_text = " ".join(root.itertext())
-  return re.sub(r"\s+", " ", raw_text).strip()
+def fetch_act_text_with_retry(xml_url, retries=4, backoff=2):
+  for attempt in range(1, retries + 1):
+    try:
+      req = urllib.request.Request(xml_url, headers=HEADERS)
+      with urllib.request.urlopen(req, timeout=45) as resp:
+        root = ET.fromstring(resp.read())
+      raw_text = " ".join(root.itertext())
+      return re.sub(r"\s+", " ", raw_text).strip()
+    except urllib.error.HTTPError as e:
+      if e.code in (429, 500, 502, 503, 504) and attempt < retries:
+        wait = backoff * (2 ** (attempt - 1))
+        print(
+            f"HTTP {e.code} on {xml_url} — retrying in {wait}s (attempt"
+            f" {attempt}/{retries})..."
+        )
+        time.sleep(wait)
+      else:
+        raise
+    except Exception as e:
+      if attempt < retries:
+        wait = backoff * (2 ** (attempt - 1))
+        print(
+            f"Error ({e}) on {xml_url} — retrying in {wait}s (attempt"
+            f" {attempt}/{retries})..."
+        )
+        time.sleep(wait)
+      else:
+        raise
 
 
 def main():
@@ -31,7 +52,10 @@ def main():
 
   file_index = 1
   current_words = 0
-  current_path = os.path.join(OUTPUT_DIR, f"uk_legislation_part_{file_index:03d}.txt")
+  skipped = 0
+  current_path = os.path.join(
+      OUTPUT_DIR, f"uk_legislation_part_{file_index:03d}.txt"
+  )
   out_file = open(current_path, "w", encoding="utf-8")
 
   for idx, item in enumerate(links, start=1):
@@ -39,11 +63,10 @@ def main():
     url = item["xml_url"]
 
     try:
-      text = fetch_act_text(url)
+      text = fetch_act_text_with_retry(url)
       block = f"=== {title} ===\nSource: {url}\n\n{text}\n\n{'='*50}\n\n"
       word_count = len(block.split())
 
-      # Roll over to a new file if adding this law exceeds 450,000 words
       if current_words > 0 and (current_words + word_count) > WORD_LIMIT_PER_FILE:
         out_file.close()
         file_index += 1
@@ -57,18 +80,22 @@ def main():
       current_words += word_count
 
       if idx % 50 == 0 or idx == total:
-        print(f"[{idx}/{total}] Processed: {title} (Current file words: {current_words})")
+        print(
+            f"[{idx}/{total}] Processed: {title} (Current file words:"
+            f" {current_words})"
+        )
 
-    except urllib.error.HTTPError as e:
-      print(f"[{idx}/{total}] HTTP {e.code} skipping {url}")
     except Exception as e:
-      print(f"[{idx}/{total}] Error skipping {url}: {e}")
+      skipped += 1
+      print(f"[{idx}/{total}] Permanently failed {url} after retries: {e}")
 
-    # Rate-limit compliance (max ~4 requests/sec -> 1,200 per 5 mins)
-    time.sleep(0.25)
+    time.sleep(0.35)
 
   out_file.close()
-  print(f"Finished. Created {file_index} combined text file(s) in '{OUTPUT_DIR}/'.")
+  print(
+      f"Finished. Created {file_index} file(s) in '{OUTPUT_DIR}/'. Skipped"
+      f" {skipped} broken URL(s)."
+  )
 
 
 if __name__ == "__main__":
