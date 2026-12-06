@@ -1,4 +1,5 @@
 import json
+import math
 import os
 import time
 import urllib.error
@@ -8,6 +9,10 @@ import xml.etree.ElementTree as ET
 LEG_TYPE = os.getenv("LEG_TYPE", "ukpga").strip()
 YEAR = os.getenv("LEG_YEAR", "").strip()
 MAX_PAGES = int(os.getenv("MAX_PAGES", "0"))
+NUM_SHARDS = int(os.getenv("NUM_SHARDS", "10"))
+FORCE_REDISCOVER = (
+    os.getenv("FORCE_REDISCOVER", "false").strip().lower() == "true"
+)
 
 HEADERS = {"User-Agent": "GitHubActions-UKLawArchiver/1.0"}
 NS = {"atom": "http://www.w3.org/2005/Atom"}
@@ -29,26 +34,20 @@ def fetch_xml_with_retry(url, retries=5, backoff=2):
     except urllib.error.HTTPError as e:
       if e.code in (429, 500, 502, 503, 504) and attempt < retries:
         wait = backoff * (2 ** (attempt - 1))
-        print(
-            f"HTTP {e.code} on {url} — retrying in {wait}s (attempt"
-            f" {attempt}/{retries})..."
-        )
+        print(f"HTTP {e.code} on {url} — retrying in {wait}s...")
         time.sleep(wait)
       else:
         raise
     except Exception as e:
       if attempt < retries:
         wait = backoff * (2 ** (attempt - 1))
-        print(
-            f"Network error ({e}) on {url} — retrying in {wait}s (attempt"
-            f" {attempt}/{retries})..."
-        )
+        print(f"Error ({e}) on {url} — retrying in {wait}s...")
         time.sleep(wait)
       else:
         raise
 
 
-def main():
+def discover_from_web():
   next_url = build_start_url()
   all_links = []
   seen_ids = set()
@@ -59,10 +58,7 @@ def main():
     try:
       root = fetch_xml_with_retry(next_url)
     except Exception as e:
-      print(
-          f"Failed to fetch feed page {page} after retries ({e}). Stopping"
-          " discovery with links collected so far."
-      )
+      print(f"Stopping discovery at page {page} due to error: {e}")
       break
 
     for entry in root.findall("atom:entry", NS):
@@ -92,7 +88,6 @@ def main():
         break
 
     if MAX_PAGES > 0 and page >= MAX_PAGES:
-      print(f"Reached MAX_PAGES limit ({MAX_PAGES}). Stopping discovery.")
       break
 
     page += 1
@@ -101,7 +96,38 @@ def main():
   with open("links.json", "w", encoding="utf-8") as f:
     json.dump(all_links, f, indent=2)
 
-  print(f"Saved {len(all_links)} legislation links to links.json")
+  return all_links
+
+
+def main():
+  if os.path.exists("links.json") and not FORCE_REDISCOVER:
+    print("Found existing links.json in repository — skipping web discovery.")
+    with open("links.json", "r", encoding="utf-8") as f:
+      all_links = json.load(f)
+  else:
+    print("No local links.json found (or force rediscover enabled) — scraping feed...")
+    all_links = discover_from_web()
+
+  total = len(all_links)
+  print(f"Loaded {total} total links.")
+
+  os.makedirs("shards", exist_ok=True)
+  actual_shards = min(NUM_SHARDS, total) if total > 0 else 0
+  chunk_size = math.ceil(total / actual_shards) if actual_shards > 0 else 1
+
+  shard_ids = []
+  for i in range(actual_shards):
+    chunk = all_links[i * chunk_size : (i + 1) * chunk_size]
+    shard_path = f"shards/shard_{i}.json"
+    with open(shard_path, "w", encoding="utf-8") as f:
+      json.dump(chunk, f)
+    shard_ids.append(i)
+    print(f"Wrote {len(chunk)} links to {shard_path}")
+
+  github_output = os.getenv("GITHUB_OUTPUT")
+  if github_output:
+    with open(github_output, "a", encoding="utf-8") as f:
+      f.write(f"shards={json.dumps(shard_ids)}\n")
 
 
 if __name__ == "__main__":
