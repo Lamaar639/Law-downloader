@@ -1,25 +1,35 @@
-name: Scrape UK Legislation for NotebookLM
+name: Scrape UK Legislation for NotebookLM (Parallel)
 
 on:
   workflow_dispatch:
     inputs:
+      force_rediscover:
+        description: 'Ignore saved links.json and re-scrape links from web? (true/false)'
+        required: true
+        default: 'false'
       leg_type:
-        description: 'Legislation type (e.g., ukpga = UK Public General Acts, uksi = Statutory Instruments, all = Everything)'
+        description: 'Legislation type (ukpga, uksi, all) — ignored if using saved links.json'
         required: true
         default: 'ukpga'
       leg_year:
-        description: 'Specific year (e.g., 2024) or leave blank for all years'
+        description: 'Specific year (e.g., 2024) or leave blank for all'
         required: false
         default: ''
       max_pages:
-        description: 'Max feed pages to scan (100 laws per page). Set 0 for all pages.'
+        description: 'Max feed pages (100 laws/page). 0 = all.'
         required: true
         default: '0'
+      num_shards:
+        description: 'Parallel workers (max 20 on GitHub Free; 10 recommended)'
+        required: true
+        default: '10'
 
 jobs:
   discover-links:
     runs-on: ubuntu-latest
     timeout-minutes: 120
+    outputs:
+      shards: ${{ steps.discover.outputs.shards }}
     steps:
       - name: Checkout repository
         uses: actions/checkout@v4
@@ -29,24 +39,33 @@ jobs:
         with:
           python-version: '3.11'
 
-      - name: Discover legislation links
+      - name: Prepare and shard links
+        id: discover
         env:
+          FORCE_REDISCOVER: ${{ github.event.inputs.force_rediscover }}
           LEG_TYPE: ${{ github.event.inputs.leg_type }}
           LEG_YEAR: ${{ github.event.inputs.leg_year }}
           MAX_PAGES: ${{ github.event.inputs.max_pages }}
+          NUM_SHARDS: ${{ github.event.inputs.num_shards }}
         run: python discover.py
 
-      - name: Upload links.json artifact
+      - name: Upload shards artifact
         uses: actions/upload-artifact@v4
         with:
-          name: discovered-links
-          path: links.json
+          name: legislation-shards
+          path: shards/
           retention-days: 7
 
-  scrape-and-combine:
+  scrape-shards:
     needs: discover-links
+    if: ${{ needs.discover-links.outputs.shards != '[]' && needs.discover-links.outputs.shards != '' }}
     runs-on: ubuntu-latest
     timeout-minutes: 360
+    strategy:
+      fail-fast: false
+      max-parallel: 10
+      matrix:
+        shard: ${{ fromJson(needs.discover-links.outputs.shards) }}
     steps:
       - name: Checkout repository
         uses: actions/checkout@v4
@@ -56,17 +75,21 @@ jobs:
         with:
           python-version: '3.11'
 
-      - name: Download links.json artifact
+      - name: Download shards artifact
         uses: actions/download-artifact@v4
         with:
-          name: discovered-links
+          name: legislation-shards
+          path: shards/
 
-      - name: Scrape XML and build NotebookLM text files
+      - name: Scrape assigned shard
+        env:
+          SHARD_ID: ${{ matrix.shard }}
+          NUM_SHARDS: ${{ github.event.inputs.num_shards }}
         run: python scrape.py
 
-      - name: Upload combined NotebookLM text files
+      - name: Upload shard text files
         uses: actions/upload-artifact@v4
         with:
-          name: uk-laws-notebooklm-txt
+          name: uk-laws-shard-${{ matrix.shard }}
           path: notebooklm_files/*.txt
           retention-days: 30
