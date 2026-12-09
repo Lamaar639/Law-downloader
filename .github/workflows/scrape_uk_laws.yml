@@ -3,31 +3,18 @@ name: Scrape UK Legislation for NotebookLM (Parallel)
 on:
   workflow_dispatch:
     inputs:
-      force_rediscover:
-        description: 'Ignore saved links.json and re-scrape links from web? (true/false)'
-        required: true
-        default: 'false'
-      leg_type:
-        description: 'Legislation type (ukpga, uksi, all) — ignored if using saved links.json'
-        required: true
-        default: 'ukpga'
-      leg_year:
-        description: 'Specific year (e.g., 2024) or leave blank for all'
+      target_shards:
+        description: 'Comma-separated shards to scrape (e.g. 2,3,4,5,6,7,8,9) or blank for all'
         required: false
-        default: ''
-      max_pages:
-        description: 'Max feed pages (100 laws/page). 0 = all.'
-        required: true
-        default: '0'
+        default: '2,3,4,5,6,7,8,9'
       num_shards:
-        description: 'Parallel workers (max 20 on GitHub Free; 10 recommended)'
+        description: 'Total shards to split links.json into (keep at 10 to match previous run)'
         required: true
         default: '10'
 
 jobs:
   discover-links:
     runs-on: ubuntu-latest
-    timeout-minutes: 120
     outputs:
       shards: ${{ steps.discover.outputs.shards }}
     steps:
@@ -39,15 +26,21 @@ jobs:
         with:
           python-version: '3.11'
 
-      - name: Prepare and shard links
+      - name: Split links.json into shards
         id: discover
         env:
-          FORCE_REDISCOVER: ${{ github.event.inputs.force_rediscover }}
-          LEG_TYPE: ${{ github.event.inputs.leg_type }}
-          LEG_YEAR: ${{ github.event.inputs.leg_year }}
-          MAX_PAGES: ${{ github.event.inputs.max_pages }}
           NUM_SHARDS: ${{ github.event.inputs.num_shards }}
-        run: python discover.py
+          TARGET_SHARDS: ${{ github.event.inputs.target_shards }}
+        run: |
+          python discover.py
+          python -c '
+          import os, json
+          target = os.getenv("TARGET_SHARDS", "").strip()
+          if target:
+              chosen = [int(x.strip()) for x in target.split(",") if x.strip()]
+              with open(os.environ["GITHUB_OUTPUT"], "a") as f:
+                  f.write(f"shards={json.dumps(chosen)}\n")
+          '
 
       - name: Upload shards artifact
         uses: actions/upload-artifact@v4
@@ -58,12 +51,11 @@ jobs:
 
   scrape-shards:
     needs: discover-links
-    if: ${{ needs.discover-links.outputs.shards != '[]' && needs.discover-links.outputs.shards != '' }}
     runs-on: ubuntu-latest
     timeout-minutes: 360
     strategy:
       fail-fast: false
-      max-parallel: 10
+      max-parallel: 3
       matrix:
         shard: ${{ fromJson(needs.discover-links.outputs.shards) }}
     steps:
@@ -84,10 +76,9 @@ jobs:
       - name: Scrape assigned shard
         env:
           SHARD_ID: ${{ matrix.shard }}
-          NUM_SHARDS: ${{ github.event.inputs.num_shards }}
         run: python scrape.py
 
-      - name: Upload shard text files
+      - name: Upload shard markdown files
         uses: actions/upload-artifact@v4
         with:
           name: uk-laws-shard-${{ matrix.shard }}
