@@ -91,5 +91,5 @@ jobs:
         uses: actions/upload-artifact@v4
         with:
           name: uk-laws-shard-${{ matrix.shard }}
-          path: notebooklm_files/*.txt
+          path: notebooklm_files/*.md
           retention-days: 30
